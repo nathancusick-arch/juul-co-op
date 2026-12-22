@@ -79,6 +79,10 @@ LDM_SHEET = "LDM_All_Stores"
 LDM_COLUMNS = ["Post Code", "HUB Number", "Location Name"]
 REPORT_PREFIX = "The Co-operative weekly_"
 
+# The newer audit export puts the question number in front of each question,
+# e.g. "Q37 - Please enter your age:". The older export has the question only.
+QUESTION_PREFIX = re.compile(r"^\s*Q\d+\s*-\s*")
+
 
 def clean_postcode(value):
     """Return a postcode in uppercase outward/inward form for matching."""
@@ -117,6 +121,37 @@ def parse_visit_time(value):
     return None
 
 
+def normalise_export_columns(export):
+    """Give new-format exports the same column names as old-format exports.
+
+    The question number is removed from each header. The new format also has
+    separate columns where different surveys ask the same question, which the
+    old format holds in one column. These are combined, using the last answer
+    given if an audit has more than one (as the old format does).
+    """
+    columns = {}
+    for position, header in enumerate(export.columns):
+        name = QUESTION_PREFIX.sub("", str(header))
+        values = export.iloc[:, position]
+        if name in columns:
+            values = values.where(values.str.strip().ne(""), columns[name])
+        columns[name] = values
+    return pd.DataFrame(columns, index=export.index)
+
+
+def missing_question_columns(export):
+    """List report questions that the audit export has no column for."""
+    calculated = {"Retailer", "Hub", "Location Name"}
+    return [
+        source_column
+        for source_column in COLUMN_MAP.values()
+        if source_column is not None
+        and source_column not in calculated
+        and not source_column.startswith("__")
+        and source_column not in export.columns
+    ]
+
+
 def read_audit_export(file_bytes):
     try:
         export = pd.read_csv(
@@ -132,6 +167,8 @@ def read_audit_export(file_bytes):
             keep_default_na=False,
             encoding="cp1252",
         )
+
+    export = normalise_export_columns(export)
 
     missing = sorted(REQUIRED_EXPORT_COLUMNS - set(export.columns))
     if missing:
@@ -369,6 +406,7 @@ def generate_report(audit_bytes, ldm_bytes, previous_report_bytes, as_of_date=No
             "new_count": 0,
             "cutoff_date": cutoff_date,
             "unmatched_postcodes": [],
+            "missing_questions": [],
         }
 
     expected_headers = list(COLUMN_MAP)
@@ -409,6 +447,7 @@ def generate_report(audit_bytes, ldm_bytes, previous_report_bytes, as_of_date=No
         "new_count": len(new_rows),
         "cutoff_date": cutoff_date,
         "unmatched_postcodes": unmatched_postcodes,
+        "missing_questions": missing_question_columns(export),
     }
 
 
@@ -421,7 +460,7 @@ def main():
     )
 
     audit_file = st.file_uploader(
-        "1. Upload audits_basic_data_export.csv", type=["csv"]
+        "1. Upload the audit export (new or old format)", type=["csv"]
     )
     ldm_file = st.file_uploader(
         "2. Upload Juul Co-op LDM.xlsx", type=["xlsx"]
@@ -453,6 +492,12 @@ def main():
                     + ", ".join(details["unmatched_postcodes"])
                     + ". Hub and Location Name have been set to "
                     "'NOT ON THE LIST' for those audits."
+                )
+            if details["missing_questions"]:
+                st.warning(
+                    "The audit export has no column for these questions, so "
+                    "they are blank for the new audits:\n\n- "
+                    + "\n- ".join(details["missing_questions"])
                 )
 
             st.download_button(
